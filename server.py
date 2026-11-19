@@ -17,22 +17,30 @@ Routes
 Credentials come from PVMS_USER and PVMS_PASSWORD. The service refuses to start
 without them, so an unprotected deploy is not possible by accident.
 
+Sign in works two ways. A browser gets a sign-in form (POST /login) that sets a
+session cookie, so it does not depend on the native Basic Auth prompt, which some
+managed browsers suppress. Tools such as curl can still send the credential as HTTP
+Basic Auth. Leading and trailing spaces around a pasted user name or password are
+ignored. A failed sign-in says so on the page instead of re-prompting silently.
+
     PVMS_USER=... PVMS_PASSWORD=... python3 server.py
 """
 from __future__ import annotations
 
 import base64
+import hashlib
 import hmac
 import logging
 import os
 import sys
+import urllib.parse
+from http.cookies import SimpleCookie
 from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 STATIC = Path(__file__).resolve().parent / "static"
-REALM = "Port Canaveral PVMS"
 
 # route -> file in static/
 ROUTES = {
@@ -59,13 +67,57 @@ ALIASES = {
 
 USER = os.environ.get("PVMS_USER", "").strip()
 PASSWORD = os.environ.get("PVMS_PASSWORD", "").strip()
+COOKIE = "pvms_session"
+SESSION_HOURS = 12
 
 log = logging.getLogger("pvms")
 
 
-def _expected_header() -> str:
-    raw = f"{USER}:{PASSWORD}".encode()
-    return "Basic " + base64.b64encode(raw).decode()
+def _credentials_match(user: str, password: str) -> bool:
+    """Constant time match of a submitted pair against the configured one.
+
+    Both sides are stripped: a credential pasted from an email often carries a
+    trailing space or newline, and that is not a reason to lock a reviewer out.
+    """
+    u = hmac.compare_digest(user.strip().encode(), USER.encode())
+    p = hmac.compare_digest(password.strip().encode(), PASSWORD.encode())
+    return u and p
+
+
+def _session_token() -> str:
+    # Derived from the password, so rotating PVMS_PASSWORD signs every browser out
+    # and no second secret has to exist on Render.
+    return hmac.new(PASSWORD.encode(), b"pvms-session-v1", hashlib.sha256).hexdigest()
+
+
+def _login_page(message: str = "", next_path: str = "/") -> bytes:
+    note = (f'<p style="color:#b3261e;margin:0 0 1rem">{message}</p>' if message else "")
+    nxt = urllib.parse.quote(next_path, safe="/")
+    return (
+        "<!doctype html><meta charset=utf-8>"
+        "<meta name=viewport content=\"width=device-width,initial-scale=1\">"
+        "<title>Sign in</title>"
+        "<body style=\"font:16px/1.6 system-ui;padding:3rem 1.5rem;color:#0d1f30;"
+        "max-width:26rem;margin:0 auto\">"
+        "<h1 style=\"font-size:1.25rem;margin:0 0 .25rem\">Port Canaveral PVMS</h1>"
+        "<p style=\"margin:0 0 1.5rem;color:#4a5968\">This preview is private. "
+        "Sign in to continue.</p>"
+        f"{note}"
+        f"<form method=post action=\"/login?next={nxt}\" autocomplete=off>"
+        "<label style=\"display:block;margin:0 0 1rem\">User name"
+        "<input name=user required autocapitalize=none autocorrect=off spellcheck=false "
+        "style=\"display:block;width:100%;box-sizing:border-box;margin-top:.25rem;"
+        "padding:.6rem .7rem;font:inherit;border:1px solid #9aa7b4;border-radius:4px\">"
+        "</label>"
+        "<label style=\"display:block;margin:0 0 1.25rem\">Password"
+        "<input name=password type=password required "
+        "style=\"display:block;width:100%;box-sizing:border-box;margin-top:.25rem;"
+        "padding:.6rem .7rem;font:inherit;border:1px solid #9aa7b4;border-radius:4px\">"
+        "</label>"
+        "<button style=\"font:inherit;font-weight:600;padding:.6rem 1.4rem;"
+        "background:#0d1f30;color:#fff;border:0;border-radius:4px;cursor:pointer\">"
+        "Sign in</button></form></body>"
+    ).encode()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -89,20 +141,72 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(body)
 
-    def _authorised(self) -> bool:
-        got = self.headers.get("Authorization", "")
-        # compare_digest on the whole header keeps the comparison constant time and
-        # avoids leaking the username length separately from the password.
-        return hmac.compare_digest(got, _expected_header())
+    def _authorised(self) -> str:
+        """Return which credential admitted the request, or "" for none.
 
-    def _challenge(self):
-        body = (b"<!doctype html><meta charset=utf-8>"
-                b"<title>Sign in</title>"
-                b"<body style=\"font:16px/1.6 system-ui;padding:3rem;color:#0d1f30\">"
-                b"<h1 style=\"font-size:1.25rem\">Port Canaveral PVMS</h1>"
-                b"<p>This preview is private. Sign in to continue.</p></body>")
-        self._send(HTTPStatus.UNAUTHORIZED, body,
-                   extra={"WWW-Authenticate": f'Basic realm="{REALM}", charset="UTF-8"'})
+        The name is logged on a refusal (never a value) so a reviewer's failed attempt
+        can be told apart from a bare page load or a stale cookie.
+        """
+        auth = self.headers.get("Authorization", "")
+        if auth.startswith("Basic "):
+            try:
+                user, _, password = base64.b64decode(auth[6:].strip()).decode("utf-8").partition(":")
+            except Exception:
+                user = password = ""
+            if _credentials_match(user, password):
+                return "basic"
+            self._refused = "basic header present, no match"
+        jar = SimpleCookie()
+        try:
+            jar.load(self.headers.get("Cookie", ""))
+        except Exception:
+            jar = SimpleCookie()
+        if COOKIE in jar:
+            if hmac.compare_digest(jar[COOKIE].value, _session_token()):
+                return "cookie"
+            self._refused = "cookie present, no match"
+        return ""
+
+    _refused = "no credential sent"
+
+    def _secure(self) -> bool:
+        return self.headers.get("X-Forwarded-Proto", "").lower() == "https"
+
+    def _challenge(self, next_path: str = "/", message: str = ""):
+        log.info("refused %s %s: %s", self.command, self.path.split("?", 1)[0], self._refused)
+        self._send(HTTPStatus.UNAUTHORIZED, _login_page(message, next_path))
+
+    def _safe_next(self) -> str:
+        query = urllib.parse.urlparse(self.path).query
+        nxt = urllib.parse.parse_qs(query).get("next", ["/"])[0]
+        # Only a path on this site. Never an absolute or scheme relative URL.
+        if not nxt.startswith("/") or nxt.startswith("//") or "\\" in nxt:
+            return "/"
+        return nxt
+
+    def do_POST(self):
+        path = self.path.split("?", 1)[0]
+        if path != "/login":
+            self._send(HTTPStatus.NOT_FOUND, b"not found", "text/plain; charset=utf-8")
+            return
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > 4096:
+            self._send(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, b"too large", "text/plain; charset=utf-8")
+            return
+        form = urllib.parse.parse_qs(self.rfile.read(length).decode("utf-8", "replace"))
+        user = form.get("user", [""])[0]
+        password = form.get("password", [""])[0]
+        nxt = self._safe_next()
+        if not _credentials_match(user, password):
+            self._refused = "form submitted, no match"
+            self._challenge(nxt, "The user name or password did not match. Check for a "
+                                 "missing character and try again.")
+            return
+        cookie = (f"{COOKIE}={_session_token()}; Path=/; HttpOnly; SameSite=Lax; "
+                  f"Max-Age={SESSION_HOURS * 3600}" + ("; Secure" if self._secure() else ""))
+        log.info("signed in by form")
+        self._send(HTTPStatus.SEE_OTHER, b"", "text/plain; charset=utf-8",
+                   extra={"Location": nxt, "Set-Cookie": cookie})
 
     # ------------------------------------------------------------------ verbs
     def do_HEAD(self):
@@ -117,8 +221,20 @@ class Handler(BaseHTTPRequestHandler):
         # preview is public. Render therefore has no health check path and marks the
         # service live on the port binding instead, which is also less churn than a
         # path check on a single instance.
+        if path == "/logout":
+            self._send(HTTPStatus.SEE_OTHER, b"", "text/plain; charset=utf-8",
+                       extra={"Location": "/",
+                              "Set-Cookie": f"{COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"})
+            return
+
         if not self._authorised():
-            self._challenge()
+            self._challenge(next_path=path if path in ROUTES or path.lower() in ALIASES else "/")
+            return
+
+        if path == "/login":
+            # Already signed in and landed on the form by a stale link.
+            self._send(HTTPStatus.SEE_OTHER, b"", "text/plain; charset=utf-8",
+                       extra={"Location": "/"})
             return
 
         if path == "/healthz":

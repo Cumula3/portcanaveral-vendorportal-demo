@@ -15,6 +15,19 @@ Short aliases also resolve, so a pasted or half remembered URL still lands:
 `/apply`, `/application`, `/new`, `/portal`, `/vendor`, `/pvms`, and any of the
 `.html` forms.
 
+## Signing in
+
+The site shows its own sign-in form. A browser that suppresses the native Basic Auth
+prompt (managed Chrome or Edge, some corporate proxies) still gets in, and a wrong
+password is reported on the page instead of a silent re-prompt. A good sign-in sets a
+12 hour `pvms_session` cookie, HttpOnly and Secure behind Render, derived from the
+password, so rotating `PVMS_PASSWORD` signs every browser out. Spaces around a pasted
+user name or password are ignored. `/logout` clears the cookie.
+
+Tools can still send HTTP Basic Auth, so `curl -u user:password` keeps working.
+Every refusal is logged with its cause (no credential sent, form submitted with no
+match, cookie present with no match) and never with a value.
+
 ## Why a web service and not a Render Static Site
 
 Render Static Sites cannot do HTTP Basic Auth, and this preview has to be private.
@@ -68,7 +81,7 @@ Auto deploy does not fire from a public repo without the GitHub App webhook. Dep
 change with:
 
 ```bash
-curl -sS -X POST "https://api.render.com/v1/services/srv-daaq3pp5efls73b4hr8g/deploys" \
+curl -sS -X POST "https://api.render.com/v1/services/srv-dbrks5l9fdbs738i4dug/deploys" \
   -H "Authorization: Bearer $RENDER_API_KEY" -H "Content-Type: application/json" \
   -d '{"clearCache":"do_not_clear"}'
 ```

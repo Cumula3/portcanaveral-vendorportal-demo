@@ -15,6 +15,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -36,12 +37,24 @@ def check(label: str, got, want) -> None:
         print(f"  FAIL  {label}: got {got!r}, want {want!r}")
 
 
-def get(base: str, path: str, auth: str | None = None):
-    req = urllib.request.Request(base + path)
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None
+
+
+OPENER = urllib.request.build_opener(NoRedirect)
+
+
+def get(base: str, path: str, auth: str | None = None, cookie: str | None = None,
+        data: dict | None = None):
+    body = urllib.parse.urlencode(data).encode() if data is not None else None
+    req = urllib.request.Request(base + path, data=body)
     if auth:
         req.add_header("Authorization", "Basic " + auth)
+    if cookie:
+        req.add_header("Cookie", cookie)
     try:
-        with urllib.request.urlopen(req, timeout=10) as r:
+        with OPENER.open(req, timeout=10) as r:
             return r.status, r.read().decode("utf-8", "replace"), dict(r.headers)
     except urllib.error.HTTPError as e:
         return e.code, e.read().decode("utf-8", "replace"), dict(e.headers)
@@ -78,9 +91,40 @@ def main() -> int:
         print("\nauthentication")
         check("no credentials on / is 401", get(base, "/")[0], 401)
         check("wrong password is 401", get(base, "/", BAD)[0], 401)
-        check("challenge sends WWW-Authenticate",
-              "Basic" in get(base, "/")[2].get("WWW-Authenticate", ""), True)
+        check("refusal page carries the sign-in form",
+              'action="/login' in get(base, "/")[1], True)
+        check("refusal page sets no native prompt", "WWW-Authenticate" in get(base, "/")[2], False)
         check("correct credentials on / is 200", get(base, "/", GOOD)[0], 200)
+        padded = base64.b64encode(f" {USER} :{PASSWORD}\n".encode()).decode()
+        check("padded credentials are accepted", get(base, "/", padded)[0], 200)
+        check("garbage basic header is 401", get(base, "/", "!!notbase64")[0], 401)
+
+        print("\nsign-in form")
+        st, body, _ = get(base, "/login", data={"user": USER, "password": "wrong"})
+        check("wrong password on the form is 401", st, 401)
+        check("wrong password says so", "did not match" in body, True)
+        st, body, h = get(base, "/login?next=/vendor-portal",
+                          data={"user": f" {USER} ", "password": f"{PASSWORD} "})
+        check("good form sign-in redirects", st, 303)
+        check("redirect goes to next", h.get("Location"), "/vendor-portal")
+        setc = h.get("Set-Cookie", "")
+        check("session cookie set", setc.startswith("pvms_session="), True)
+        check("session cookie HttpOnly", "HttpOnly" in setc, True)
+        cookie = setc.split(";", 1)[0]
+        check("cookie admits /", get(base, "/", cookie=cookie)[0], 200)
+        check("cookie admits /netsuite", get(base, "/netsuite", cookie=cookie)[0], 200)
+        check("tampered cookie is 401", get(base, "/", cookie="pvms_session=deadbeef")[0], 401)
+        st, _, h = get(base, "/login?next=https://evil.example/", data={"user": USER, "password": PASSWORD})
+        check("absolute next is replaced by /", h.get("Location"), "/")
+        st, _, h = get(base, "/login?next=//evil.example", data={"user": USER, "password": PASSWORD})
+        check("scheme relative next is replaced by /", h.get("Location"), "/")
+        st, _, h = get(base, "/logout", cookie=cookie)
+        check("logout redirects", st, 303)
+        check("logout clears the cookie", "Max-Age=0" in h.get("Set-Cookie", ""), True)
+        check("/login while signed in redirects home", get(base, "/login", cookie=cookie)[0], 303)
+        check("POST elsewhere is 404", get(base, "/netsuite", data={"x": "y"})[0], 404)
+        st, body, _ = get(base, "/vendor-portal")
+        check("refused deep link keeps next", 'next=/vendor-portal' in body, True)
         for p in ("/netsuite", "/new-application", "/vendor-portal"):
             check(f"no credentials on {p} is 401", get(base, p)[0], 401)
 
