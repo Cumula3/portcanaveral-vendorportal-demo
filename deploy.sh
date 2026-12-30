@@ -18,7 +18,7 @@ cd "$(dirname "$0")"
 : "${RENDER_API_KEY:?RENDER_API_KEY is not set}"
 : "${PVMS_PASSWORD:?set PVMS_PASSWORD to the password reviewers will be given}"
 PVMS_USER="${PVMS_USER:-portcanaveral}"
-OWNER="${RENDER_OWNER:-tea-commfvsf7o1s73f757og}"   # Oakmorelabs
+OWNER="${RENDER_OWNER:-tea-commfvsf7o1s73f757og}"   # Cumula 3
 REPO="https://github.com/ncanoCumula3/portcanaveral-vendorportal-demo"
 
 payload=$(python3 - "$OWNER" "$REPO" "$PVMS_USER" "$PVMS_PASSWORD" <<'PY'

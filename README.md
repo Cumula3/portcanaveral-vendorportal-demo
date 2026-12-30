@@ -67,7 +67,7 @@ drop the new file in `~/Downloads` under the same name and rebuild.
 
 https://portcanaveral-vendorportal-demo.onrender.com
 
-Render service `portcanaveral-vendorportal-demo`, Oakmorelabs workspace, Ohio,
+Render service `portcanaveral-vendorportal-demo`, Cumula 3 workspace, Ohio,
 starter plan, one instance. Every route including `/healthz` is behind the
 credential, so the service has no health check path and Render marks it live on the
 port binding. A path based health check on a single instance was producing
